@@ -1,1024 +1,166 @@
-var t =
-    window.TrelloPowerUp.iframe();
-
-
-// ======================================================
-// ELEMENTE
-// ======================================================
-
-var fieldsGrid =
-    document.getElementById(
-        'fieldsGrid'
-    );
-
-
-var plausibilityWarning =
-    document.getElementById(
-        'plausibilityWarning'
-    );
-
-
-// Nicht "status" nennen: kollidiert global mit window.status
-var statusEl =
-    document.getElementById(
-        'status'
-    );
-
-
-// ======================================================
-// STATE
-// ======================================================
-
-var schema =
-    null;
-
-
-var storedValues =
-    {};
-
-
-var currentListName =
-    '';
-
-
-var canWrite =
-    false;
-
-
-var loaded =
-    false;
-
-
-var statusTimer =
-    null;
-
-
-// ======================================================
-// KARTENDATEN
-// ======================================================
-
-function extractValues(data) {
-
-    if (
-        data &&
-        data.v === 2 &&
-        data.values
-    ) {
-
-        return Object.assign(
-            {},
-            data.values
-        );
-
-    }
-
-
-    return Object.assign(
-        {},
-        data || {}
-    );
-}
-
-
-// ======================================================
-// FIELD FINDEN
-// ======================================================
-
-function getField(fieldId) {
-
-    if (
-        !schema ||
-        !Array.isArray(
-            schema.fields
-        )
-    ) {
-
-        return null;
-
-    }
-
-
-    return schema.fields.find(
-        function (field) {
-
-            return (
-                field.id ===
-                fieldId
-            );
-
-        }
-    ) || null;
-}
-
-
-// ======================================================
-// LISTENNAME NORMALISIEREN
-// ======================================================
-
-function normalizeListName(name) {
-
-    return String(name || '')
-
-        .replace(
-            /↓/g,
-            ''
-        )
-
-        .replace(
-            /\s+/g,
-            ' '
-        )
-
-        .trim()
-
-        .toLowerCase();
-}
-
-
-// ======================================================
-// PLAUSIBILITÄTSCHECK
-// ======================================================
-
-function checkPlausibility() {
-
-    var normalizedList =
-        normalizeListName(
-            currentListName
-        );
-
-
-    // ==================================================
-    // LISTE -> ERWARTETER RANG
-    // ==================================================
-
-    /*
-     * Prüfung nur von Interessenten
-     * bis Commander.
-     */
-
-    var listRules = {
-
-        'interessenten':
-            'private-first-class',
-
-        'lance corporal':
-            'lance-corporal',
-
-        'corporal':
-            'corporal',
-
-        'sergeant':
-            'sergeant',
-
-        'staff sergeant':
-            'staff-sergeant',
-
-        'sergeant major':
-            'sergeant-major',
-
-        'lieutenant':
-            'lieutenant',
-
-        'first lieutenant':
-            'first-lieutenant',
-
-        'captain':
-            'captain',
-
-        'major':
-            'major',
-
-        'commander':
-            'commander'
-
+/* Ein Codepfad für Kartenrückseite (Autosave) und alten Dialog (Speichern).
+   Pro Änderung nur geänderte Felder mit dem letzten Trello-Stand zusammenführen. */
+(() => {
+    const t = window.TrelloPowerUp.iframe();
+    CTUI.init(t);
+    const manual = !!window.CT_MANUAL_SAVE;
+    const byId = id => document.getElementById(id);
+    const form = byId('ctFields'), grid = byId('fieldsGrid'), retry = byId('retry');
+    const controls = new Map(), pending = new Map();
+    let schema, current, listName, allowed, loading = 0, checking = false, saving = false;
+    const resize = () => Promise.resolve(t.sizeTo('#ctFields')).catch(() => {});
+    const info = (message, kind = '') => {
+        byId('status').textContent = message;
+        byId('status').className = kind;
+        resize();
     };
-
-
-    /*
-     * Außerhalb der relevanten Spalten
-     * keine Plausibilitätswarnung.
-     */
-
-    if (
-        !listRules[
-            normalizedList
-        ]
-    ) {
-
-        plausibilityWarning.style.display =
-            'none';
-
-
-        return;
-
+    function warn() {
+        const node = byId('plausibilityWarning');
+        const issues = CTRules.issues(schema, current, listName);
+        node.hidden = !issues.length;
+        node.textContent = issues.map(issue => issue.text).join(' ');
+        resize();
+    }
+    function paint(field, control) {
+        control.style.setProperty('--field-color', control.value ?
+            CTRules.color(ctGetValueColor(field,control.value)) : 'var(--line)');
     }
 
-
-    // ==================================================
-    // RANG -> POSITION
-    // ==================================================
-
-    /*
-     * Private First Class hat
-     * keine Positionsebene.
-     */
-
-    var positionRules = {
-
-        'lance-corporal':
-            'mannschaft',
-
-        'corporal':
-            'mannschaft',
-
-        'sergeant':
-            'unteroffizierebene',
-
-        'staff-sergeant':
-            'unteroffizierebene',
-
-        'sergeant-major':
-            'unteroffizierebene',
-
-        'lieutenant':
-            'fuehrungsebene',
-
-        'first-lieutenant':
-            'fuehrungsebene',
-
-        'captain':
-            'hohe-fuehrungsebene',
-
-        'major':
-            'hohe-fuehrungsebene',
-
-        'commander':
-            'hohe-fuehrungsebene'
-
-    };
-
-
-    var rankField =
-        getField(
-            'rank'
-        );
-
-
-    var positionField =
-        getField(
-            'position'
-        );
-
-
-    if (!rankField) {
-
-        plausibilityWarning.style.display =
-            'none';
-
-
-        return;
-
-    }
-
-
-    var rank =
-        ctNormalizeValue(
-            rankField,
-            storedValues.rank || ''
-        );
-
-
-    /*
-     * Fehlender Rang:
-     * keine Plausibilitätswarnung.
-     */
-
-    if (!rank) {
-
-        plausibilityWarning.style.display =
-            'none';
-
-
-        return;
-
-    }
-
-
-    /*
-     * Custom-Ränge / High General
-     * werden ignoriert.
-     */
-
-    var isKnownRank =
-        rank ===
-        'private-first-class'
-
-        ||
-
-        !!positionRules[
-            rank
-        ];
-
-
-    if (!isKnownRank) {
-
-        plausibilityWarning.style.display =
-            'none';
-
-
-        return;
-
-    }
-
-
-    // ==================================================
-    // 1. LISTE <-> RANG
-    // ==================================================
-
-    if (
-        rank !==
-        listRules[
-            normalizedList
-        ]
-    ) {
-
-        plausibilityWarning.style.display =
-            'block';
-
-
-        return;
-
-    }
-
-
-    // ==================================================
-    // 2. RANG <-> POSITION
-    // ==================================================
-
-    /*
-     * PFC wird übersprungen.
-     */
-
-    if (
-        positionRules[
-            rank
-        ]
-
-        &&
-
-        positionField
-    ) {
-
-        var position =
-            ctNormalizeValue(
-                positionField,
-                storedValues.position || ''
-            );
-
-
-        if (
-            position !==
-            positionRules[
-                rank
-            ]
-        ) {
-
-            plausibilityWarning.style.display =
-                'block';
-
-
-            return;
-
-        }
-
-    }
-
-
-    plausibilityWarning.style.display =
-        'none';
-}
-
-
-// ======================================================
-// FARBE SETZEN
-// ======================================================
-
-function setControlColor(
-    control,
-    color
-) {
-
-    var colors = [
-
-        'light-gray',
-        'red',
-        'blue',
-        'green',
-        'purple',
-        'orange',
-        'yellow',
-        'sky',
-        'lime'
-
-    ];
-
-
-    colors.forEach(
-        function (item) {
-
-            control.classList.remove(
-                'color-' +
-                item
-            );
-
-        }
-    );
-
-
-    control.classList.add(
-        'color-' +
-        (
-            color ||
-            'light-gray'
-        )
-    );
-}
-
-
-// ======================================================
-// STATUS
-// ======================================================
-
-function setStatus(
-    text,
-    resetAfter
-) {
-
-    clearTimeout(
-        statusTimer
-    );
-
-
-    statusEl.textContent =
-        text;
-
-
-    if (resetAfter) {
-
-        statusTimer =
-            setTimeout(
-                function () {
-
-                    statusEl.textContent =
-                        canWrite
-
-                            ? 'Änderungen werden automatisch gespeichert.'
-
-                            : 'Nur-Lese-Ansicht';
-
-                },
-                resetAfter
-            );
-
-    }
-}
-
-
-// ======================================================
-// SPEICHERN
-// ======================================================
-
-function saveData() {
-
-    if (
-        !loaded ||
-        !canWrite
-    ) {
-
-        return;
-
-    }
-
-
-    checkPlausibility();
-
-
-    setStatus(
-        'Speichere...'
-    );
-
-
-    return t.set(
-
-        'card',
-
-        'shared',
-
-        'characterData',
-
-        {
-            v: 2,
-
-            values:
-                storedValues
-        }
-
-    ).then(
-        function () {
-
-            setStatus(
-                'Gespeichert ✓',
-                1200
-            );
-
-        }
-    ).catch(
-        function (error) {
-
-            console.error(
-                'CT Fields Save Error:',
-                error
-            );
-
-
-            setStatus(
-                'Fehler beim Speichern',
-                2500
-            );
-
-        }
-    );
-}
-
-
-// ======================================================
-// SELECT
-// ======================================================
-
-function createSelect(
-    field,
-    currentValue
-) {
-
-    var select =
-        document.createElement(
-            'select'
-        );
-
-
-    var empty =
-        document.createElement(
-            'option'
-        );
-
-
-    empty.value =
-        '';
-
-
-    empty.textContent =
-        '-- Keine Auswahl --';
-
-
-    select.appendChild(
-        empty
-    );
-
-
-    (
-        field.options ||
-        []
-    ).forEach(
-        function (option) {
-
-            var element =
-                document.createElement(
-                    'option'
-                );
-
-
-            element.value =
-                option.id;
-
-
-            element.textContent =
-                option.label;
-
-
-            select.appendChild(
-                element
-            );
-
-        }
-    );
-
-
-    var normalized =
-        ctNormalizeValue(
-            field,
-            currentValue
-        );
-
-
-    /*
-     * Alte gespeicherte Werte
-     * weiterhin anzeigen.
-     */
-
-    if (
-        normalized
-
-        &&
-
-        !(
-            field.options ||
-            []
-        ).some(
-            function (option) {
-
-                return (
-                    option.id ===
-                    normalized
-                );
-
+    async function flush() {
+        if (!allowed || checking || saving) return;
+        saving = true;
+        retry.hidden = true;
+        if (manual) byId('submit').disabled = true;
+        try {
+            while (pending.size) {
+                info('Speichere …');
+                const batch = new Map(pending);
+                const data = await t.get('card','shared','characterData',{});
+                const live = CTRules.values(data);
+                const next = {...live, ...Object.fromEntries(batch)};
+                await t.set('card','shared','characterData',{v:2,values:next});
+                for (const [id,value] of batch) if (pending.get(id) === value) pending.delete(id);
             }
-        )
-    ) {
-
-        var legacy =
-            document.createElement(
-                'option'
-            );
-
-
-        legacy.value =
-            normalized;
-
-
-        legacy.textContent =
-            normalized +
-            ' (Altwert)';
-
-
-        select.appendChild(
-            legacy
-        );
-
-    }
-
-
-    select.value =
-        normalized ||
-        '';
-
-
-    setControlColor(
-
-        select,
-
-        select.value
-
-            ? ctGetValueColor(
-                field,
-                select.value
-            )
-
-            : 'light-gray'
-
-    );
-
-
-    select.addEventListener(
-        'change',
-        function () {
-
-            storedValues[
-                field.id
-            ] =
-                select.value;
-
-
-            setControlColor(
-
-                select,
-
-                select.value
-
-                    ? ctGetValueColor(
-                        field,
-                        select.value
-                    )
-
-                    : 'light-gray'
-
-            );
-
-
-            checkPlausibility();
-
-
-            saveData();
-
+            info('Gespeichert ✓','ok');
+            if (manual) await t.closeModal();
+        } catch (error) {
+            retry.hidden = manual;
+            info('Änderung nicht gespeichert. ' + (error.message || 'Bitte erneut versuchen.'),'error');
+        } finally {
+            saving = false;
+            if (manual) byId('submit').disabled = false;
         }
-    );
+    }
 
+    async function checkSlot(optionId) {
+        const [cards, lists, me] = await Promise.all([t.cards('id','name','idList'),t.lists('id','name'),t.card('id')]);
+        const members = new Set(lists.filter(l => CTRules.members.includes(CTRules.list(l.name))).map(l => l.id));
+        const values = {};
+        await Promise.all(cards.filter(c => members.has(c.idList)).map(async card => {
+            values[card.id] = CTRules.values(await t.get(card.id,'shared','characterData',{}));
+        }));
+        values[me.id] = {...current,adjutant:optionId};
+        return ctHeadcountPlan(cards,lists,values,schema).find(entry =>
+            entry.kind === 'adjutant:' + optionId && entry.max && entry.count > entry.max);
+    }
 
-    return select;
-}
-
-
-// ======================================================
-// TEXT / DATUM
-// ======================================================
-
-function createInput(
-    field,
-    currentValue
-) {
-
-    var input =
-        document.createElement(
-            'input'
-        );
-
-
-    input.type =
-        field.type ===
-        'date'
-
-            ? 'date'
-
-            : 'text';
-
-
-    input.value =
-        currentValue ||
-        '';
-
-
-    setControlColor(
-
-        input,
-
-        input.value
-            ? field.color
-            : 'light-gray'
-
-    );
-
-
-    input.addEventListener(
-        'input',
-        function () {
-
-            setControlColor(
-
-                input,
-
-                input.value
-                    ? field.color
-                    : 'light-gray'
-
-            );
-
+    async function change(field, control) {
+        if (!allowed) return;
+        const next = control.value.trim(), prev = ctNormalizeValue(field,current[field.id]);
+        if (prev === next) return;
+        if (field.id === 'adjutant' && next && field.type === 'select') {
+            checking = control.disabled = true;
+            if (manual) byId('submit').disabled = true;
+            info('Prüfe Adjutantenplätze …');
+            let error;
+            try {
+                const full = await checkSlot(next);
+                if (full) error = full.label + ' ist voll (' + (full.count-1) + '/' + full.max + '). Auswahl zurückgesetzt.';
+            } catch {
+                error = 'Platz konnte nicht geprüft werden. Bitte erneut auswählen.';
+            } finally {
+                checking = control.disabled = false;
+                if (manual) byId('submit').disabled = false;
+            }
+            if (error) {
+                control.value = prev;
+                paint(field,control);
+                byId('slotWarning').textContent = error;
+                byId('slotWarning').hidden = false;
+                info('Adjutant unverändert.','error');
+                if (!manual && pending.size) flush();
+                return;
+            }
         }
-    );
+        if (field.id === 'adjutant') byId('slotWarning').hidden = true;
+        current[field.id] = next;
+        pending.set(field.id,next);
+        paint(field,control);
+        warn();
+        if (manual) info('Ungespeicherte Änderungen');
+        else flush();
+    }
 
-
-    input.addEventListener(
-        'change',
-        function () {
-
-            storedValues[
-                field.id
-            ] =
-                input.value.trim();
-
-
-            saveData();
-
+    function add(field, index) {
+        const wrapper = document.createElement('div'), label = document.createElement('label');
+        const choice = field.type === 'select';
+        const control = document.createElement(choice ? 'select' : 'input');
+        wrapper.className = 'field';
+        label.htmlFor = control.id = 'ct-' + index;
+        label.title = label.textContent = field.label;
+        control.dataset.field = field.id;
+        const value = ctNormalizeValue(field,current[field.id]);
+        if (choice) {
+            control.add(new Option('Keine Auswahl',''));
+            for (const option of field.options || []) control.add(new Option(option.label,option.id));
+            if (value && !ctFindOption(field,value)) control.add(new Option(value+' (Altwert)',value));
+        } else {
+            control.type = field.type === 'date' ? 'date' : 'text';
+            control.placeholder = field.id === 'ctId' ? 'z. B. 62-7597' : 'Eintragen';
         }
-    );
-
-
-    if (
-        field.type ===
-        'text'
-    ) {
-
-        input.addEventListener(
-            'keydown',
-            function (event) {
-
-                if (
-                    event.key ===
-                    'Enter'
-                ) {
-
-                    event.preventDefault();
-
-                    input.blur();
-
-                }
-
-            }
-        );
-
+        control.value = value || '';
+        control.disabled = !allowed;
+        paint(field,control);
+        control.addEventListener('input', () => paint(field,control));
+        control.addEventListener('change', () => change(field,control));
+        control.addEventListener('keydown', e => {
+            if (e.key === 'Enter' && !choice) { e.preventDefault(); control.blur(); }
+        });
+        controls.set(field.id,control);
+        wrapper.append(label,control);
+        grid.append(wrapper);
     }
 
-
-    return input;
-}
-
-
-// ======================================================
-// FIELD RENDERN
-// ======================================================
-
-function renderField(field) {
-
-    var wrapper =
-        document.createElement(
-            'div'
-        );
-
-
-    wrapper.className =
-        'field';
-
-
-    var label =
-        document.createElement(
-            'label'
-        );
-
-
-    label.textContent =
-        field.label;
-
-
-    label.title =
-        field.label;
-
-
-    var currentValue =
-        storedValues[
-            field.id
-        ] || '';
-
-
-    var control;
-
-
-    if (
-        field.type ===
-        'select'
-    ) {
-
-        control =
-            createSelect(
-                field,
-                currentValue
-            );
-
-    } else {
-
-        control =
-            createInput(
-                field,
-                currentValue
-            );
-
+    retry.onclick = flush;
+    form.onsubmit = event => { event.preventDefault(); if (manual) flush(); };
+    if (manual) {
+        byId('cancelButton').onclick = () => t.closeModal();
+        byId('submit').disabled = true;
     }
-
-
-    control.disabled =
-        !canWrite;
-
-
-    wrapper.appendChild(
-        label
-    );
-
-
-    wrapper.appendChild(
-        control
-    );
-
-
-    fieldsGrid.appendChild(
-        wrapper
-    );
-}
-
-
-// ======================================================
-// LADEN
-// ======================================================
-
-t.render(
-    function () {
-
-        loaded =
-            false;
-
-
-        canWrite =
-            t.memberCanWriteToModel(
-                'card'
-            );
-
-
-        return Promise.all([
-
-            t.get(
-                'board',
-                'shared',
-                'ctSchema',
-                null
-            ),
-
-            t.get(
-                'card',
-                'shared',
-                'characterData',
-                {}
-            ),
-
-            t.list(
-                'name'
-            )
-
-        ]).then(
-            function (values) {
-
-                schema =
-                    ctDecodeSchema(
-                        values[0]
-                    );
-
-
-                storedValues =
-                    extractValues(
-                        values[1]
-                    );
-
-
-                currentListName =
-                    values[2] &&
-                    values[2].name
-
-                        ? values[2].name
-
-                        : '';
-
-
-                fieldsGrid.innerHTML =
-                    '';
-
-
-                (
-                    schema.fields ||
-                    []
-                ).forEach(
-                    renderField
-                );
-
-
-                checkPlausibility();
-
-
-                statusEl.textContent =
-                    canWrite
-
-                        ? 'Änderungen werden automatisch gespeichert.'
-
-                        : 'Nur-Lese-Ansicht';
-
-
-                loaded =
-                    true;
-
-
-                return t.sizeTo(
-                    '#ctFields'
-                );
-
-            }
-        ).catch(
-            function (error) {
-
-                console.error(
-                    'CT Fields Load Error:',
-                    error
-                );
-
-
-                statusEl.textContent =
-                    'CT Fields konnten nicht geladen werden.';
-
-            }
-        );
-
+    async function load() {
+        if (pending.size || saving || checking || grid.contains(document.activeElement)) return;
+        const ticket = ++loading;
+        try {
+            const [raw,data,list,legacy,permission] = await Promise.all([
+                t.get('board','shared','ctSchema',null),t.get('card','shared','characterData',{}),
+                t.list('name'),manual ? t.get('card','shared','rank','') : '',t.memberCanWriteToModel('card')
+            ]);
+            if (ticket !== loading || pending.size || saving || checking || grid.contains(document.activeElement)) return;
+            allowed = !!permission;
+            schema = ctDecodeSchema(raw);
+            current = {...CTRules.values(data)};
+            if (legacy && !current.rank) { current.rank = legacy; pending.set('rank',legacy); }
+            listName = list?.name;
+            grid.replaceChildren();
+            controls.clear();
+            schema.fields.forEach(add);
+            warn();
+            info(!allowed ? 'Nur lesen' : manual ? '' : 'Änderungen werden automatisch gespeichert.');
+            if (manual) byId('submit').disabled = !allowed;
+            await resize();
+        } catch (error) {
+            info('Felder konnten nicht geladen werden. Karte erneut öffnen.','error');
+        }
     }
-);
+    t.render(load);
+})();

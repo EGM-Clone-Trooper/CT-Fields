@@ -20,6 +20,15 @@
  * Untereinheiten-Karten bekommen zusätzlich die Besetzungsliste
  * in der Beschreibung (Leitung, Stellv. Leitung, Mitglieder, Vakant).
  *
+ * Spalte "Adjutanten": Karten wie "RMC [1/3]" bekommen die Zahl im
+ * Titel und die Namensliste ("- Name" / "- Vakant") aus dem Feld
+ * "Adjutant" aller Mitglieder (jeder Rang zählt).
+ *
+ * Strikes: Jeder Strike (Label + Enddatum im Feld "Strike") bekommt einen
+ * Eintrag im Abschnitt "## Strikes" der Beschreibung. Ist das Enddatum
+ * vorbei, werden Label und Datum entfernt und der Eintrag als
+ * "abgelaufen am …" markiert.
+ *
  * Läuft im Hintergrund, solange jemand mit Schreibzugriff
  * (CT Fields → Schreibzugriff erlaubt) das Board offen hat.
  * Geschrieben wird nur, wenn sich die Zahl geändert hat.
@@ -29,18 +38,12 @@
 
     var INFO_LIST = 'allgemeines';
 
-    var MEMBER_LISTS = [
-        'lance corporal',
-        'corporal',
-        'sergeant',
-        'staff sergeant',
-        'sergeant major',
-        'lieutenant',
-        'first lieutenant',
-        'captain',
-        'major',
-        'commander'
-    ];
+    const MEMBER_LISTS = CTRules.members;
+
+    // Adjutanten-Karten: "RMC [1/3]" in der Spalte "Adjutanten"
+    var ADJ_LIST = 'adjutanten';
+    var ADJ_TITLE = /^(.+?)(\s*\[\s*)(\d+)(\s*\/\s*(\d+)\s*\]\s*)$/;
+    var LIST_LINE = /^\s*[-*+]\s+/;
 
     // Neue Karten (z. B. aus der Vorlage) werden auch hier erkannt
     var NEWCOMER_LISTS = ['interessenten', 'interesenten'];
@@ -67,15 +70,7 @@
     }
 
 
-    function storedValues(data) {
-
-        if (data && data.v === 2 && data.values) {
-            return data.values;
-        }
-
-        return data || {};
-    }
-
+    const storedValues = CTRules.values;
 
     /*
      * Titel "Rancor Battalion" -> Kürzel "rb",
@@ -192,7 +187,7 @@
         add('Stellv. Leitung', people.deputy, hasRole.deputy);
         add('Mitglied', people.member, false);
 
-        while (lines.length < max) {
+        while (lines.length < Math.min(max, 1000)) {
             lines.push('**Mitglied:** Vakant');
         }
 
@@ -295,6 +290,176 @@
     }
 
 
+    // ------------------------------------------------------
+    // STRIKES: Verlauf in der Beschreibung + automatischer Ablauf
+    // ------------------------------------------------------
+
+    var STRIKE_HEAD = /^\s*#{1,6}\s*\**\s*Strikes\s*\**\s*$/i;
+    var ANY_HEAD = /^\s*#{1,6}\s/;
+    var STRIKE_LINE = /^(\s*[-*+]\s*)(.*?strike)\s*:\s*(.*)$/i;
+    var GERMAN_DATE = /\d{1,2}\.\d{1,2}\.\d{4}/g;
+
+    function germanDate(date) {
+        return pad(date.getDate()) + '.' + pad(date.getMonth() + 1) + '.' + date.getFullYear();
+    }
+
+    function isoToGerman(iso) {
+        var p = String(iso || '').split('-');
+        return p.length === 3 ? p[2] + '.' + p[1] + '.' + p[0] : '';
+    }
+
+    function startOfDay(date) {
+        return new Date(date.getFullYear(), date.getMonth(), date.getDate());
+    }
+
+    const parseIso = CTRules.date;
+
+    /*
+     * Fügt einen Verlaufseintrag hinzu / aktualisiert ihn.
+     *   action 'active':  Label läuft bis endGerman
+     *   action 'expired': Label ist abgelaufen (heute)
+     * Format der Zeile:  - 2. Strike: 18.12.2026 bis 20.12.2026
+     *                    - 2. Strike: 18.12.2026 bis 20.12.2026 (abgelaufen am 21.12.2026)
+     */
+    function updateStrikeHistory(desc, label, endGerman, action, todayGerman, reason) {
+
+        var lines = desc.split('\n');
+        var head = -1;
+
+        for (var i = 0; i < lines.length; i++) {
+            if (STRIKE_HEAD.test(lines[i])) {
+                head = i;
+                break;
+            }
+        }
+
+        // offene (nicht abgelaufene) Zeile zu diesem Label suchen
+        var open = -1;
+        var lastItem = -1;
+
+        if (head !== -1) {
+            for (var j = head + 1; j < lines.length && !ANY_HEAD.test(lines[j]); j++) {
+                var m = STRIKE_LINE.exec(lines[j]);
+                if (m) {
+                    lastItem = j;
+                    if (m[2].trim().toLowerCase() === label.trim().toLowerCase() && !/abgelaufen|ersetzt/i.test(m[3])) {
+                        open = j;
+                    }
+                }
+            }
+        }
+
+        if (open !== -1) {
+
+            var match = STRIKE_LINE.exec(lines[open]);
+            var rest = match[3];
+            var dates = rest.match(GERMAN_DATE) || [];
+            var start = dates.length >= 2 ? dates[0] : (dates.length === 1 && !/^\s*bis/i.test(rest) ? dates[0] : '');
+            var extra = rest.replace(/^.*?\d{1,2}\.\d{1,2}\.\d{4}(\s*bis\s*\d{1,2}\.\d{1,2}\.\d{4})?/i, '');
+
+            if (action === 'replaced') {
+                lines[open] = lines[open].replace(/\s+$/, '') + ' (ersetzt am ' + todayGerman + ')';
+                return lines.join('\n');
+            }
+
+            var core = (start ? start + ' bis ' : 'bis ') + endGerman;
+            var next = match[1] + match[2] + ': ' + core + extra + (action === 'expired' ? ' (abgelaufen am ' + todayGerman + ')' : '');
+
+            if (next === lines[open]) {
+                return desc;
+            }
+
+            lines[open] = next;
+            return lines.join('\n');
+        }
+
+        if (action === 'replaced') {
+            return desc;
+        }
+
+        var line = '- ' + label + ': ' +
+            (action === 'expired' ? 'bis ' + endGerman : todayGerman + ' bis ' + endGerman) +
+            (reason ? ', Grund: ' + String(reason).replace(/\s+/g, ' ').trim() : '') +
+            (action === 'expired' ? ' (abgelaufen am ' + todayGerman + ')' : '');
+
+        if (head !== -1) {
+            lines.splice(lastItem !== -1 ? lastItem + 1 : head + 1, 0, lastItem !== -1 ? line : '\n' + line);
+            return lines.join('\n').replace(/\n{3,}/g, '\n\n');
+        }
+
+        // Abschnitt neu: vor "## Kontakt", sonst ans Ende
+        var block = '## Strikes\n\n' + line;
+        var contact = -1;
+
+        for (var k = 0; k < lines.length; k++) {
+            if (/^\s*#{1,6}\s*\**\s*Kontakt/i.test(lines[k])) {
+                contact = k;
+                break;
+            }
+        }
+
+        if (contact !== -1) {
+            lines.splice(contact, 0, block, '');
+            return lines.join('\n');
+        }
+
+        return desc.trim() ? desc.replace(/\s+$/, '') + '\n\n' + block : block;
+    }
+
+
+    /*
+     * Was pro Karte zu tun ist.
+     *   strikeFieldId  ID des Datumsfelds "Strike" (oder null)
+     *   isStrikeLabel  function(label) -> bool
+     * Rückgabe: [{ cardId, newDesc (oder null), removeLabels: [ids], clearDate: bool }]
+     */
+    function strikePlan(cards, values, strikeFieldId, isStrikeLabel, now) {
+
+        var today = startOfDay(new Date(now));
+        var todayGerman = germanDate(today);
+        var result = [];
+
+        cards.forEach(function (card) {
+
+            var labels = (card.labels || []).filter(isStrikeLabel);
+            var endIso = strikeFieldId ? (values[card.id] || {})[strikeFieldId] : '';
+            var end = parseIso(endIso);
+
+            if (!labels.length || !end) {
+                // ohne Label oder ohne Datum: nichts automatisch (Overview zeigt den Hinweis)
+                if (!labels.length && end && end < today) {
+                    // Datum abgelaufen, Label schon weg: Datum aufräumen
+                    result.push({ cardId: card.id, newDesc: null, removeLabels: [], clearDate: true });
+                }
+                return;
+            }
+
+            var expired = end < today;
+            var desc = card.desc || '';
+            var next = desc;
+
+            var reason = (values[card.id] || {}).strikeReason || '';
+
+            labels.forEach(function (label) {
+                next = updateStrikeHistory(next, label.name || 'Strike', isoToGerman(endIso), expired ? 'expired' : 'active', todayGerman, reason);
+            });
+
+            if (next === desc && !expired) {
+                return;
+            }
+
+            result.push({
+                cardId: card.id,
+                newDesc: next !== desc ? next : null,
+                removeLabels: expired ? labels.map(function (label) { return label.id; }) : [],
+                clearDate: expired
+            });
+        });
+
+        return result;
+    }
+
+
     /*
      * Reine Rechnung, ohne Trello-Zugriff (testbar).
      *
@@ -328,6 +493,13 @@
         var unitCounts = {};
         var unitPeople = {};   // optionId -> [{ name, rank }]
 
+        var adjField = ((schema && schema.fields) || []).find(function (field) {
+            return field.id === 'adjutant';
+        }) || null;
+
+        var adjOptions = adjField ? (adjField.options || []) : [];
+        var adjPeople = {};    // optionId -> [{ name, rank }]
+
         cards.forEach(function (card) {
 
             var list = listName[card.idList];
@@ -346,6 +518,19 @@
                 memberCount++;
             }
 
+
+            // Adjutant: zählt bei jedem Rang
+            var rawAdj = adjField ? (values[card.id] || {}).adjutant : '';
+            var adjId = rawAdj && typeof ctNormalizeValue === 'function'
+                ? ctNormalizeValue(adjField, rawAdj)
+                : rawAdj;
+
+            if (adjId) {
+                (adjPeople[adjId] = adjPeople[adjId] || []).push({
+                    name: shortName(card.name),
+                    rank: MEMBER_LISTS.indexOf(list)
+                });
+            }
 
             if (NO_UNIT_SLOT.indexOf(list) !== -1 || !unitField) {
                 return;
@@ -419,6 +604,7 @@
                 cardId: card.id,
                 label: match[4].trim(),
                 max: max,
+                group: kind === 'members' ? 'members' : 'unit',
                 color: kind !== 'members' && group && group[0] ? group[0].color : null,
                 desc: card.desc,
                 newDesc: newDesc,
@@ -431,32 +617,94 @@
             });
         });
 
+        // ---------- Adjutanten ----------
+
+        cards.forEach(function (card) {
+
+            if (listName[card.idList] !== ADJ_LIST || !adjField) {
+                return;
+            }
+
+            var match = ADJ_TITLE.exec(card.name || '');
+
+            if (!match) {
+                return;
+            }
+
+            var label = normalize(match[1]);
+
+            var option = adjOptions.find(function (item) {
+                return normalize(item.label) === label || normalize(item.id) === label;
+            });
+
+            if (!option) {
+                return;
+            }
+
+            var people = (adjPeople[option.id] || []).slice().sort(function (a, b) {
+                return b.rank - a.rank || a.name.localeCompare(b.name, 'de');
+            });
+
+            var max = parseInt(match[5], 10) || 0;
+            var lines = people.map(function (person) { return '- ' + person.name; });
+
+            while (lines.length < Math.min(max, 1000)) {
+                lines.push('- Vakant');
+            }
+
+            result.push({
+                cardId: card.id,
+                group: 'adjutant',
+                label: match[1].trim(),
+                max: max,
+                color: option.color || null,
+                desc: card.desc,
+                newDesc: updateList(card.desc || '', lines),
+                name: card.name,
+                newName: match[1] + match[2] + people.length + match[4],
+                count: people.length,
+                kind: 'adjutant:' + option.id
+            });
+        });
+
         return result;
     }
 
 
-    function updateCard(token, cardId, params) {
+    /*
+     * Ersetzt die erste Aufzählung ("- …"-Zeilen) der Beschreibung.
+     * Text davor und danach bleibt. Ohne Aufzählung: Liste anhängen.
+     */
 
-        var query = Object.keys(params).map(function (key) {
-            return encodeURIComponent(key) + '=' + encodeURIComponent(params[key]);
-        });
+    function updateList(desc, lines) {
 
-        var url =
-            'https://api.trello.com/1/cards/' + encodeURIComponent(cardId) +
-            '?' + query.join('&') +
-            '&key=' + encodeURIComponent(window.CT_TRELLO_APP_KEY) +
-            '&token=' + encodeURIComponent(token);
+        var all = desc.split('\n');
+        var first = -1;
+        var last = -1;
 
-        return fetch(url, { method: 'PUT' }).then(function (response) {
-
-            if (!response.ok) {
-                throw new Error('Trello-API antwortet mit HTTP ' + response.status);
+        for (var i = 0; i < all.length; i++) {
+            if (LIST_LINE.test(all[i])) {
+                if (first === -1) {
+                    first = i;
+                }
+                last = i;
+            } else if (first !== -1 && all[i].trim() !== '') {
+                break;
             }
+        }
 
-            return response.json();
-        });
+        var block = lines.join('\n');
+
+        if (first === -1) {
+            return desc.trim() ? desc.replace(/\s+$/, '') + '\n\n' + block : block;
+        }
+
+        return all.slice(0, first).concat([block], all.slice(last + 1)).join('\n');
     }
 
+
+    const removeLabel = (token,id,label) => ctLabelApi(token,id,label,'DELETE');
+    const updateCard = (token,id,params) => ctCardApi(token,id,params,'PUT');
 
     var running = false;
     var lastWritten = {};
@@ -467,7 +715,7 @@
      * Gibt die Liste der Änderungen zurück ([] wenn nichts zu tun).
      */
 
-    function run(t) {
+    function run(t, snapshot) {
 
         if (running || !window.CT_TRELLO_APP_KEY || typeof ctRestGetTokenInfo !== 'function') {
             return Promise.resolve([]);
@@ -475,16 +723,21 @@
 
         running = true;
 
-        var cards, lists, schema;
+        var cards, lists, schema, promoRaw;
 
-        return Promise.all([
+        // Vom Dashboard liegen dieselben Daten schon vor. Kopien verhindern, dass
+        // die Automatik den angezeigten Stand während der Bearbeitung verändert.
+        const initial = snapshot ? Promise.resolve([
+            snapshot.info, snapshot.cards.map(c=>({...c})), snapshot.lists, snapshot.schema, snapshot.promo
+        ]) : Promise.all([
             ctRestGetTokenInfo(t),
-            t.cards('id', 'name', 'idList', 'desc'),
+            t.cards('id', 'name', 'idList', 'desc', 'labels'),
             t.lists('id', 'name'),
-            t.get('board', 'shared', 'ctSchema', null)
-        ])
+            t.get('board', 'shared', 'ctSchema', null),
+            t.get('board', 'shared', 'ctPromo', null)
+        ]);
 
-        .then(function (data) {
+        return initial.then(function (data) {
 
             var info = data[0];
 
@@ -495,6 +748,7 @@
             cards = data[1] || [];
             lists = data[2] || [];
             schema = ctDecodeSchema(data[3]);
+            promoRaw = data[4];
 
             var infoList = lists.find(function (list) {
                 return normalize(list.name) === INFO_LIST;
@@ -511,8 +765,20 @@
             });
 
             var values = {};
+            const before = new Map(cards.map(c=>[c.id,{...c}]));
+            async function unchanged(id,keys) {
+                const previous = before.get(id);
+                const live = await ctCardApi(info.token,id,{fields:'name,desc,idList,labels'});
+                const labelIDs = card => (card.labels || []).map(l=>l.id).sort().join(',');
+                return live.idList === previous.idList && keys.every(k=>k==='labels'
+                    ? labelIDs(live)===labelIDs(previous) : (live[k] || '')===(previous[k] || ''));
+            }
 
             return Promise.all(members.map(function (card) {
+                if (snapshot && snapshot.values[card.id]) {
+                    values[card.id]={...snapshot.values[card.id]};
+                    return;
+                }
                 return t.get(card.id, 'shared', 'characterData', {}).then(function (data) {
                     values[card.id] = storedValues(data);
                 });
@@ -521,36 +787,96 @@
             .then(function () {
 
                 var changes = plan(cards, lists, values, schema).filter(function (item) {
+                    if (item.newName === item.name && item.newDesc === item.desc) {
+                        delete lastWritten[item.cardId];
+                        return false;
+                    }
                     var key = item.newName + '\u0000' + item.newDesc;
-                    return (item.newName !== item.name || item.newDesc !== item.desc) && lastWritten[item.cardId] !== key;
+                    return lastWritten[item.cardId] !== key;
+                });
+
+                // Strikes: Verlauf + Ablauf
+                var strikeField = ((schema && schema.fields) || []).find(function (field) {
+                    return field.type === 'date' && /strike/i.test(String(field.label || ''));
+                });
+                var strikeIds = promoRaw && Array.isArray(promoRaw.l) ? promoRaw.l : [];
+                var strikes = strikePlan(members, values, strikeField ? strikeField.id : null, function (label) {
+                    return strikeIds.indexOf(label.id) !== -1 || /strike/i.test(String(label.name || ''));
+                }, Date.now());
+
+                // Nicht aus dem alten Board-Snapshot ganze Karten zurückschreiben.
+                const original = JSON.parse(JSON.stringify(values));
+                async function patch(id, fields) {
+                    const live = storedValues(await t.get(id, 'shared', 'characterData', {}));
+                    if (Object.keys(fields).some(key => (live[key] || '') !== (original[id][key] || ''))) return;
+                    await t.set(id, 'shared', 'characterData', {v:2, values:{...live,...fields}});
+                }
+
+                // Beschreibungen mit Strike-Verlauf weiterreichen, damit
+                // "Aufgenommen am" darauf aufbaut und nichts überschreibt
+                strikes.forEach(function (item) {
+                    if (item.newDesc !== null) {
+                        var card = members.find(function (c) { return c.id === item.cardId; });
+                        if (card) card.desc = item.newDesc;
+                    }
+                    if (item.clearDate && strikeField && values[item.cardId]) {
+                        values[item.cardId][strikeField.id] = '';
+                    }
                 });
 
                 // Neue Karten: Aufgenommen am + Letzte Beförderung
                 var fresh = newcomerPlan(members, values, Date.now());
 
-                return fresh.reduce(function (chain, item) {
+                return strikes.reduce(function (chain, item) {
+                    return chain.then(function () {
+
+                        var key = 'strike:' + item.cardId;
+                        var sig = JSON.stringify(item);
+
+                        if (lastWritten[key] === sig) {
+                            return null;
+                        }
+
+                        // Verlauf sichern, bevor Label und Enddatum entfernt werden.
+                        return (async () => {
+                            if (!await unchanged(item.cardId,['labels','desc'])) return;
+                            const live = storedValues(await t.get(item.cardId,'shared','characterData',{}));
+                            if ([strikeField?.id,'strikeReason'].filter(Boolean).some(k=>
+                                (live[k]||'') !== (original[item.cardId][k]||''))) return;
+                            if (item.newDesc !== null) {
+                                await updateCard(info.token,item.cardId,{desc:item.newDesc});
+                                before.get(item.cardId).desc = item.newDesc;
+                            }
+                            for (const id of item.removeLabels) await removeLabel(info.token,item.cardId,id);
+                            if (item.clearDate && strikeField) await patch(item.cardId,{[strikeField.id]:'',strikeReason:''});
+                            lastWritten[key] = sig;
+                        })();
+                    });
+                }, Promise.resolve())
+
+
+                .then(function () {
+                    return fresh.reduce(function (chain, item) {
                     return chain.then(function () {
 
                         var steps = [];
 
                         if (item.newDesc !== null && lastWritten['join:' + item.cardId] !== item.newDesc) {
-                            steps.push(updateCard(info.token, item.cardId, { desc: item.newDesc }).then(function () {
+                            steps.push(unchanged(item.cardId,['desc']).then(async ok=>{
+                                if (!ok) return;
+                                await updateCard(info.token,item.cardId,{desc:item.newDesc});
                                 lastWritten['join:' + item.cardId] = item.newDesc;
                             }));
                         }
 
                         if (item.promotion) {
-                            var next = {};
-                            Object.keys(values[item.cardId] || {}).forEach(function (key) {
-                                next[key] = values[item.cardId][key];
-                            });
-                            next.promotion = item.promotion;
-                            steps.push(t.set(item.cardId, 'shared', 'characterData', { v: 2, values: next }));
+                            steps.push(patch(item.cardId, {promotion:item.promotion}));
                         }
 
                         return Promise.all(steps);
                     });
-                }, Promise.resolve())
+                }, Promise.resolve());
+                })
 
                 .then(function () {
                     return changes.reduce(function (chain, item) {
@@ -566,7 +892,9 @@
                             params.desc = item.newDesc;
                         }
 
-                        return updateCard(info.token, item.cardId, params).then(function () {
+                        return unchanged(item.cardId,['name','desc']).then(async ok=>{
+                            if (!ok) return;
+                            await updateCard(info.token,item.cardId,params);
                             lastWritten[item.cardId] = item.newName + '\u0000' + item.newDesc;
                         });
                     });
@@ -581,6 +909,7 @@
 
         .catch(function (error) {
             console.warn('CT Fields Mitgliederzahl:', error);
+            if (snapshot) window.CTUI?.toast('Automatische Aktualisierung unvollständig. Bitte Board prüfen.');
             return [];
         })
 
@@ -625,6 +954,8 @@
 
     window.ctHeadcountPlan = plan;
     window.ctNewcomerPlan = newcomerPlan;
+    window.ctStrikePlan = strikePlan;
+    window.ctStrikeHistory = updateStrikeHistory;
     window.ctHeadcountRun = run;
     window.ctHeadcountSchedule = schedule;
 
